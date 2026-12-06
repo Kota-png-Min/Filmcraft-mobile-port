@@ -1,0 +1,89 @@
+name: mobile
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/mobile.yml"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CRATE: filmcraft-mobile-ffi
+
+jobs:
+  # 1. Cheap and fast: does the FFI crate compile and run on the host? A failure here is a
+  # logic/API problem, not a cross-compilation problem.
+  host-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain
+        run: rustc --version && cargo --version
+      # No --locked: adding the new workspace member changes Cargo.lock. Commit the updated
+      # Cargo.lock once, then you can switch to --locked.
+      - name: Test
+        run: cargo test --release -p ${{ env.CRATE }}
+
+  # 2. Android: libfilmcraft_mobile_ffi.so for arm64 phones.
+  android:
+    needs: host-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Point cargo-ndk at the runner's preinstalled NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Build (arm64-v8a)
+        env:
+          # Google Play requires 16 KB page alignment for apps targeting Android 15+.
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: cargo ndk -t arm64-v8a --platform 26 -o dist/jniLibs build --release -p ${{ env.CRATE }}
+      - name: Show result
+        run: ls -lh dist/jniLibs/arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-jniLibs
+          path: dist/jniLibs
+
+  # 3. iOS: static libraries for device and simulator, wrapped into one xcframework.
+  ios:
+    needs: host-test
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Build device
+        run: cargo build --release -p ${{ env.CRATE }} --target aarch64-apple-ios
+      - name: Build simulator (Apple silicon)
+        run: cargo build --release -p ${{ env.CRATE }} --target aarch64-apple-ios-sim
+      - name: Create xcframework
+        run: | xcodebuild -create-xcframework \ -library target/aarch64-apple-ios/release/libfilmcraft_mobile_ffi.a -headers crates/mobile-ffi/include \ -library target/aarch64-apple-ios-sim/release/libfilmcraft_mobile_ffi.a -headers crates/mobile-ffi/include \ -output dist/FilmCraftFFI.xcframework       - uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: dist/FilmCraftFFI.xcframework
