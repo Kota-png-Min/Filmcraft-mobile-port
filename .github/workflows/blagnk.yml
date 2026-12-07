@@ -1,0 +1,74 @@
+name: android
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CRATE: filmcraft-mobile-ffi
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Fetch FilmCraft sources
+        run: git clone --depth 1 --branch v0.21.0 https://github.com/storytold/filmcraft.git upstream || git clone --depth 1 --branch 0.21.0 https://github.com/storytold/filmcraft.git upstream || git clone --depth 1 https://github.com/storytold/filmcraft.git upstream
+
+      # The crate is stored below as gzip+base64 on single lines, so copy/paste cannot damage it.
+      - name: Write mobile crate
+        run: |
+          mkdir -p upstream/crates/mobile-ffi/src
+          echo 'H4sIAAAAAAACA31Ty27bMBC86ysW6iUBJH9AgBRwDRhwW8SH9GYIFkWubNY0KXBXVYSi/96lFNhpHj2JFHeGMzvLXaf0SR2wyrw6I9xD3lp31lG1XJ5DYx2WbWvzzCDpaDu2waeiFSy/bCD8wgh8RFgLZpUwgP5gPUIbItjtIyhvYOlNDNbAMRAT3Kxdzyw4oyLfCXcB3wI76+Hrw7KAx8G2fJtnwkxy12II8USiMUnj2GOGxvK7B85q9IRvD2JPXH7I1/WNs3SUbascYZZ9gu/2hFBf+9A5xWLoXBdi1hLIX0aQhfKwXm+gCb0XN+Pk1iMagrr3pFqsF0K3YTABCR62P6AnYd6JW6YKXmsR/ga1SjWpqddjQr5Q7nUwc04hNtbkcsXMt0g+q+xVlXIuDHmWappKxGgzygqg/AzyvXjcz1nvJY8FBQC4eU7tVjDEiq1OsP+glGAk8QKGqLoODYimkDr0pNsoo5XcJLI4XT8JSANRkhWhtVbxEICRuM6m9pY8dsnALp8V5wXkFx1pk3jyKsW19W6cMyHpm2JQEUG5iMqMouLfXt6BD5LRkJKMpuxkCEcw2KE36LVFKpLhMIHwyRJbf4BVUrdwQZ9kvjlK1XRHRInKSP9f4qvsOjjPj+Eefr/JGv68qGN7/rCKMBrc/6Tp3b1b8Rd6ynuWwwMAAA==' | tr -d ' \n' | base64 -d | gunzip > upstream/crates/mobile-ffi/Cargo.toml
+          echo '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' | tr -d ' \n' | base64 -d | gunzip > upstream/crates/mobile-ffi/src/lib.rs
+          wc -l upstream/crates/mobile-ffi/Cargo.toml upstream/crates/mobile-ffi/src/lib.rs
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Find the Android NDK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            yes | sdkmanager --install "ndk;27.2.12479018" > /dev/null
+            NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "NDK: $NDK"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+
+      - name: Build libfilmcraft_mobile_ffi.so (arm64-v8a)
+        working-directory: upstream
+        run: cargo ndk -t arm64-v8a --platform 26 -o dist/jniLibs build --release -p ${{ env.CRATE }}
+
+      - name: Check the exported C API
+        run: |
+          SO=upstream/dist/jniLibs/arm64-v8a/libfilmcraft_mobile_ffi.so
+          ls -lh "$SO"
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$NM" -D --defined-only "$SO" | grep ' T fc_' | tee /tmp/symbols.txt
+          for f in fc_init fc_session_new fc_execute fc_render_frame fc_audio_mix fc_pump; do
+            grep -q " T $f\$" /tmp/symbols.txt || { echo "missing export: $f"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-jniLibs
+          path: upstream/dist/jniLibs
+
+      # Runs the engine on the CI machine: opens the demo project, renders a frame, mixes audio.
+      # Informational: a failure here does not block the .so above.
+      - name: Smoke test on the host
+        continue-on-error: true
+        working-directory: upstream
+        run: cargo test --release -p ${{ env.CRATE }}
