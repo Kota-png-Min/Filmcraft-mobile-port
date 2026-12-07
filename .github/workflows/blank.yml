@@ -1,45 +1,497 @@
-name: Build and Release Android APK
+name: mobile
 
 on:
   push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
-permissions:
-  contents: write
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CRATE: filmcraft-mobile-ffi
+  UPSTREAM: https://github.com/storytold/filmcraft.git
 
 jobs:
-  build:
+  # The mobile FFI crate is written out by this very file, so the repository needs nothing else.
+  crate:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
-
-      - name: Build APK
-        run: ./gradlew assembleDebug
-
-      - name: Rename APK
+      - name: Write crate files
         run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/filmcraft-android.apk
+          mkdir -p mobile-ffi/src
+          cat > mobile-ffi/Cargo.toml <<'EOF_CARGO' [package] name = "filmcraft-mobile-ffi" description = "C ABI over the FilmCraft engine for iOS and Android hosts (Flutter dart:ffi, Kotlin JNA, Swift)" version.workspace = true edition.workspace = true license.workspace = true rust-version.workspace = true publish = false # Like `filmcraft-platform`, this crate is an FFI boundary and needs `unsafe`. # It does NOT use `[lints] workspace = true`, because the workspace sets `unsafe_code = "forbid"`. [lints.rust] unsafe_code = "allow" [lib] # cdylib -> libfilmcraft_mobile_ffi.so (Android) # staticlib -> libfilmcraft_mobile_ffi.a (iOS, wrapped into an xcframework) # rlib -> host-side `cargo test` crate-type = ["cdylib", "staticlib", "rlib"] # Only crates that are already in the workspace: no new third-party dependencies, # so the existing Cargo.lock entries are reused. [dependencies] filmcraft-engine = { workspace = true } filmcraft-time = { workspace = true } serde_json = { workspace = true } EOF_CARGO cat > mobile-ffi/src/lib.rs <<'EOF_LIB' //! C ABI over the FilmCraft engine for mobile hosts. //! //! The engine is already "everything is a command": the UI, the CLI, the control channel and the //! MCP server all go through `Session::execute(id, params)`. This crate exposes exactly that, //! plus the three things a phone UI needs that are not commands: //! //! * a program-monitor frame as RGBA8 (`fc_render_frame`), //! * a block of mixed program audio as interleaved stereo f32 (`fc_audio_mix`), //! * job/event polling (`fc_pump`, `fc_jobs_json`, `fc_drain_events`). //! //! Conventions //! * Strings are UTF-8, NUL-terminated. Every string RETURNED by this library must be released //! with [`fc_string_free`]. Strings PASSED IN stay owned by the caller. //! * `fc_execute` returns JSON: `{"ok": <value>}` or `{"error": "<message>"}`. //! * A panic never crosses the FFI boundary: it becomes `{"error":"panic: ..."}` or `FC_PANIC`. //! * A session is guarded by a mutex, so any host thread may call in; calls are serialised. //! Hosts should still render frames and mix audio on a worker thread/isolate, not the UI thread. use std::ffi::{CStr, CString, c_char}; use std::panic::{AssertUnwindSafe, catch_unwind}; use std::path::PathBuf; use std::ptr; use std::sync::{Arc, Mutex, MutexGuard, Once}; use std::time::Duration; use filmcraft_engine::{FsServices, Session}; use filmcraft_time::Tick; use serde_json::{Value, json}; /// Success. pub const FC_OK: i32 = 0; /// The engine has nothing to show (no active sequence, or an empty frame). pub const FC_NO_IMAGE: i32 = 1; /// A null pointer or an out-of-range argument. pub const FC_BAD_ARGS: i32 = 2; /// The engine panicked; the session is still usable but the call did nothing. pub const FC_PANIC: i32 = 3; /// Opaque session handle given to the host. pub struct FcSession { inner: Mutex<Session>, } /// An RGBA8 frame (straight alpha already composited over black, sRGB encoded). /// Release with [`fc_frame_free`]. #[repr(C)] pub struct FcFrame { pub width: u32, pub height: u32, /// Byte length of `data` (`width * height * 4`). pub len: usize, pub data: *mut u8, } fn lock(h: &FcSession) -> MutexGuard<'_, Session> {
+              // A poisoned lock only means an earlier call panicked; the session data is still coherent
+              // enough to keep editing (the engine snapshots the project copy-on-write).
+              h.inner.lock().unwrap_or_else(|e| e.into_inner())
+          }
 
-      - name: Upload APK to Release
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+          fn into_c_string(s: String) -> *mut c_char {
+              CString::new(s.replace('\0', "")).map(CString::into_raw).unwrap_or(ptr::null_mut())
+          }
+
+          /// # Safety
+          /// `p` must be null or point to a NUL-terminated string that lives for the call.
+          unsafe fn read_str(p: *const c_char) -> Option<String> {
+              if p.is_null() {
+                  return None;
+              }
+              // SAFETY: guaranteed by the caller.
+              unsafe { CStr::from_ptr(p) }.to_str().ok().map(str::to_owned)
+          }
+
+          fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+              if let Some(s) = p.downcast_ref::<&str>() {
+                  (*s).to_owned()
+              } else if let Some(s) = p.downcast_ref::<String>() {
+                  s.clone()
+              } else {
+                  "unknown".to_owned()
+              }
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Process setup
+          // ---------------------------------------------------------------------------------------------
+
+          static INIT: Once = Once::new();
+
+          /// Call once, first, from the host's main thread before any other thread uses the engine.
+          ///
+          /// `data_dir`: app-private persistent folder (Android `filesDir`, iOS Application Support).
+          /// `cache_dir`: app-private cache folder (Android `cacheDir`, iOS Caches). The engine writes
+          /// render previews and temp files to `std::env::temp_dir()`, which on Android is not writable,
+          /// so `TMPDIR` is pointed at `cache_dir`.
+          ///
+          /// # Safety
+          /// Both pointers must be null or valid NUL-terminated strings.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_init(data_dir: *const c_char, cache_dir: *const c_char) -> i32 {
+              // SAFETY: forwarded from the caller's contract.
+              let (Some(data), Some(cache)) = (unsafe { read_str(data_dir) }, unsafe { read_str(cache_dir) }) else {
+                  return FC_BAD_ARGS;
+              };
+              INIT.call_once(|| {
+                  let _ = std::fs::create_dir_all(&data);
+                  let _ = std::fs::create_dir_all(&cache);
+                  // SAFETY: `fc_init` is documented to run once before other threads use the engine, so no
+                  // other thread reads the environment concurrently.
+                  unsafe {
+                      std::env::set_var("TMPDIR", &cache);
+                      std::env::set_var("HOME", &data);
+                  }
+              });
+              FC_OK
+          }
+
+          /// Library version, a static string (do not free).
+          #[unsafe(no_mangle)]
+          pub extern "C" fn fc_version() -> *const c_char {
+              c"0.21.0-mobile.1".as_ptr()
+          }
+
+          /// Release a string returned by this library.
+          ///
+          /// # Safety
+          /// `s` must be null or a pointer returned by this library and not yet freed.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_string_free(s: *mut c_char) {
+              if !s.is_null() {
+                  // SAFETY: `s` came from `CString::into_raw` in this library.
+                  drop(unsafe { CString::from_raw(s) });
+              }
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Session lifecycle
+          // ---------------------------------------------------------------------------------------------
+
+          /// Create a session. `data_dir` (may be null) is where user export presets are kept.
+          /// Returns null on failure.
+          ///
+          /// # Safety
+          /// `data_dir` must be null or a valid NUL-terminated string.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_session_new(data_dir: *const c_char) -> *mut FcSession {
+              // SAFETY: forwarded from the caller's contract.
+              let dir = unsafe { read_str(data_dir) };
+              catch_unwind(AssertUnwindSafe(|| {
+                  let mut s = Session::new(Arc::new(FsServices));
+                  if let Some(d) = dir {
+                      s.export_presets.set_dir(&PathBuf::from(d));
+                  }
+                  Box::into_raw(Box::new(FcSession { inner: Mutex::new(s) }))
+              }))
+              .unwrap_or(ptr::null_mut())
+          }
+
+          /// Destroy a session (stops its background jobs).
+          ///
+          /// # Safety
+          /// `h` must be null or a handle from [`fc_session_new`], not used afterwards.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_session_free(h: *mut FcSession) {
+              if h.is_null() {
+                  return;
+              }
+              // SAFETY: `h` came from `Box::into_raw` in `fc_session_new`.
+              let boxed = unsafe { Box::from_raw(h) };
+              let _ = catch_unwind(AssertUnwindSafe(|| {
+                  lock(&boxed).shutdown();
+                  drop(boxed);
+              }));
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Commands
+          // ---------------------------------------------------------------------------------------------
+
+          /// Run an engine command. `params_json` may be null (= `{}`).
+          /// Returns `{"ok": …}` or `{"error": "…"}`; free it with [`fc_string_free`].
+          ///
+          /// Long commands (`file.exportMedia`, …) should be started WITHOUT `"wait": true`; then poll
+          /// [`fc_pump`] and [`fc_jobs_json`].
+          ///
+          /// # Safety
+          /// `h` must be a live handle; `id` and `params_json` valid NUL-terminated strings (or null params).
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_execute(h: *mut FcSession, id: *const c_char, params_json: *const c_char) -> *mut c_char {
+              if h.is_null() {
+                  return into_c_string(json!({"error": "null session"}).to_string());
+              }
+              // SAFETY: forwarded from the caller's contract.
+              let (id, params) = unsafe { (read_str(id), read_str(params_json)) };
+              let Some(id) = id else {
+                  return into_c_string(json!({"error": "missing command id"}).to_string());
+              };
+              let params: Value = match params.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                  None => json!({}),
+                  Some(p) => match serde_json::from_str(p) {
+                      Ok(v) => v,
+                      Err(e) => return into_c_string(json!({"error": format!("params are not valid JSON: {e}")}).to_string()),
+                  },
+              };
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              let out = match catch_unwind(AssertUnwindSafe(|| lock(h).execute(&id, params))) {
+                  Ok(Ok(v)) => json!({"ok": v}),
+                  Ok(Err(e)) => json!({"error": e.to_string()}),
+                  Err(p) => json!({"error": format!("panic: {}", panic_message(p))}),
+              };
+              into_c_string(out.to_string())
+          }
+
+          /// Advance stepped background work for up to `budget_ms`. Returns 1 if work remains, else 0.
+          ///
+          /// # Safety
+          /// `h` must be a live handle.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_pump(h: *mut FcSession, budget_ms: u32) -> i32 {
+              if h.is_null() {
+                  return 0;
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              catch_unwind(AssertUnwindSafe(|| i32::from(lock(h).pump_jobs(Duration::from_millis(u64::from(budget_ms))))))
+                  .unwrap_or(0)
+          }
+
+          /// JSON array of the session's background jobs (exports, …) with progress. Free the result.
+          ///
+          /// # Safety
+          /// `h` must be a live handle.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_jobs_json(h: *mut FcSession) -> *mut c_char {
+              if h.is_null() {
+                  return into_c_string("[]".to_owned());
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              let v = catch_unwind(AssertUnwindSafe(|| Value::Array(lock(h).jobs.iter().map(|j| j.to_json()).collect())))
+                  .unwrap_or_else(|_| json!([]));
+              into_c_string(v.to_string())
+          }
+
+          /// JSON array of UI events since the last call (project changed, toast, open sequence…).
+          /// Free the result.
+          ///
+          /// # Safety
+          /// `h` must be a live handle.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_drain_events(h: *mut FcSession) -> *mut c_char {
+              if h.is_null() {
+                  return into_c_string("[]".to_owned());
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              let s = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(&lock(h).drain_events()).unwrap_or_else(|_| "[]".into())))
+                  .unwrap_or_else(|_| "[]".into());
+              into_c_string(s)
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Picture
+          // ---------------------------------------------------------------------------------------------
+
+          /// Render the active sequence at `seconds`, scaled by `scale` (1.0 = sequence size; use 0.25–0.5
+          /// for a phone preview), as RGBA8 into `*out`. Returns `FC_OK` and fills `*out`, or an error code
+          /// and leaves `*out` untouched. Release the frame with [`fc_frame_free`].
+          ///
+          /// # Safety
+          /// `h` must be a live handle and `out` a valid pointer to an `FcFrame`.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_render_frame(h: *mut FcSession, seconds: f64, scale: f32, out: *mut FcFrame) -> i32 {
+              if h.is_null() || out.is_null() || !seconds.is_finite() || !scale.is_finite() || scale <= 0.0 {
+                  return FC_BAD_ARGS;
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              let r = catch_unwind(AssertUnwindSafe(|| {
+                  let s = lock(h);
+                  s.render_program_at(scale, Tick::from_seconds_f64(seconds)).map(|img| (img.w as u32, img.h as u32, img.over_black_rgba8()))
+              }));
+              match r {
+                  Ok(Some((w, hgt, px))) if !px.is_empty() => {
+                      let len = px.len();
+                      let data = Box::into_raw(px.into_boxed_slice()) as *mut u8;
+                      // SAFETY: `out` is valid per the contract.
+                      unsafe { *out = FcFrame { width: w, height: hgt, len, data } };
+                      FC_OK
+                  }
+                  Ok(_) => FC_NO_IMAGE,
+                  Err(_) => FC_PANIC,
+              }
+          }
+
+          /// Release a frame from [`fc_render_frame`].
+          ///
+          /// # Safety
+          /// `frame` must be null or point to a frame filled by this library and not yet freed.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_frame_free(frame: *mut FcFrame) {
+              if frame.is_null() {
+                  return;
+              }
+              // SAFETY: valid per the contract.
+              let f = unsafe { &mut *frame };
+              if !f.data.is_null() {
+                  // SAFETY: `data`/`len` came from `Box::<[u8]>::into_raw` in `fc_render_frame`.
+                  drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(f.data, f.len)) });
+                  f.data = ptr::null_mut();
+                  f.len = 0;
+              }
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Sound
+          // ---------------------------------------------------------------------------------------------
+
+          /// Sample rate of the active sequence's audio, or 0 when there is none.
+          ///
+          /// # Safety
+          /// `h` must be a live handle.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_audio_sample_rate(h: *mut FcSession) -> u32 {
+              if h.is_null() {
+                  return 0;
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              catch_unwind(AssertUnwindSafe(|| lock(h).active_sequence().map_or(0, |q| q.settings.sample_rate))).unwrap_or(0)
+          }
+
+          /// Mix `frames` sample frames of the active sequence starting at sample `start_sample` (in the
+          /// sequence's sample rate, see [`fc_audio_sample_rate`]) into `out` as INTERLEAVED STEREO f32
+          /// (`frames * 2` floats). Mono sources are duplicated to both channels.
+          /// Returns `FC_OK`, `FC_NO_IMAGE` (no sequence) or an error code.
+          ///
+          /// # Safety
+          /// `h` must be a live handle; `out` must have room for `frames * 2` floats.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn fc_audio_mix(h: *mut FcSession, start_sample: i64, frames: u32, out: *mut f32) -> i32 {
+              if h.is_null() || out.is_null() || frames == 0 || frames > 1 << 20 {
+                  return FC_BAD_ARGS;
+              }
+              // SAFETY: `h` is a live handle per the contract.
+              let h = unsafe { &*h };
+              let n = frames as usize;
+              let r = catch_unwind(AssertUnwindSafe(|| {
+                  let s = lock(h);
+                  let seq = s.active_sequence()?;
+                  let provider = s.media.provider(s.project.clone(), s.services.clone());
+                  let buf = filmcraft_engine::render::audio::mix_sequence(&s.project, seq, start_sample, n, &provider);
+                  let left = buf.channels.first();
+                  let right = buf.channels.get(1).or(left);
+                  let mut inter = vec![0.0f32; n * 2];
+                  for i in 0..n {
+                      inter[2 * i] = left.and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+                      inter[2 * i + 1] = right.and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+                  }
+                  Some(inter)
+              }));
+              match r {
+                  Ok(Some(inter)) => {
+                      // SAFETY: `out` has room for `frames * 2` floats per the contract.
+                      unsafe { ptr::copy_nonoverlapping(inter.as_ptr(), out, inter.len()) };
+                      FC_OK
+                  }
+                  Ok(None) => FC_NO_IMAGE,
+                  Err(_) => FC_PANIC,
+              }
+          }
+
+          // ---------------------------------------------------------------------------------------------
+          // Host-side smoke test (runs on the CI Linux runner before the phone builds)
+          // ---------------------------------------------------------------------------------------------
+
+          #[cfg(test)]
+          mod tests {
+              use super::*;
+
+              fn call(h: *mut FcSession, id: &str, params: &str) -> Value {
+                  let id = CString::new(id).unwrap();
+                  let p = CString::new(params).unwrap();
+                  // SAFETY: `h` is live and both strings outlive the call.
+                  let raw = unsafe { fc_execute(h, id.as_ptr(), p.as_ptr()) };
+                  // SAFETY: `raw` is a valid string returned by `fc_execute`.
+                  let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_owned();
+                  // SAFETY: `raw` came from `fc_execute` and is freed once.
+                  unsafe { fc_string_free(raw) };
+                  serde_json::from_str(&text).unwrap()
+              }
+
+              #[test]
+              fn demo_project_renders_a_frame_and_mixes_audio() {
+                  let dir = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+                  // SAFETY: valid strings.
+                  assert_eq!(unsafe { fc_init(dir.as_ptr(), dir.as_ptr()) }, FC_OK);
+                  // SAFETY: valid string.
+                  let h = unsafe { fc_session_new(dir.as_ptr()) };
+                  assert!(!h.is_null());
+
+                  let opened = call(h, "file.openDemoProject", "{}");
+                  assert!(opened.get("error").is_none(), "openDemoProject failed: {opened}");
+
+                  let mut frame = FcFrame { width: 0, height: 0, len: 0, data: ptr::null_mut() };
+                  // SAFETY: live handle, valid out pointer.
+                  let code = unsafe { fc_render_frame(h, 0.5, 0.25, &mut frame) };
+                  assert_eq!(code, FC_OK);
+                  assert!(frame.width > 0 && frame.height > 0);
+                  assert_eq!(frame.len, frame.width as usize * frame.height as usize * 4);
+                  // SAFETY: the frame was filled by `fc_render_frame`.
+                  unsafe { fc_frame_free(&mut frame) };
+                  assert!(frame.data.is_null());
+
+                  // SAFETY: live handle.
+                  let sr = unsafe { fc_audio_sample_rate(h) };
+                  assert!(sr > 0);
+                  let mut pcm = vec![0.0f32; 1024 * 2];
+                  // SAFETY: live handle; `pcm` has room for 1024 stereo frames.
+                  assert_eq!(unsafe { fc_audio_mix(h, 0, 1024, pcm.as_mut_ptr()) }, FC_OK);
+
+                  // SAFETY: live handle, never used again.
+                  unsafe { fc_session_free(h) };
+              }
+
+              #[test]
+              fn bad_arguments_are_refused_not_crashed() {
+                  let mut frame = FcFrame { width: 0, height: 0, len: 0, data: ptr::null_mut() };
+                  // SAFETY: null handle is the case under test; the out pointer is valid.
+                  assert_eq!(unsafe { fc_render_frame(ptr::null_mut(), 0.0, 1.0, &mut frame) }, FC_BAD_ARGS);
+                  // SAFETY: a null handle is documented to return an error object.
+                  let raw = unsafe { fc_execute(ptr::null_mut(), c"x".as_ptr(), ptr::null()) };
+                  // SAFETY: valid string from `fc_execute`.
+                  let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_owned();
+                  // SAFETY: freed once.
+                  unsafe { fc_string_free(raw) };
+                  assert!(text.contains("error"));
+              }
+          }
+          EOF_LIB
+          ls -l mobile-ffi mobile-ffi/src
+      - uses: actions/upload-artifact@v4
         with:
-          files: dist/filmcraft-android.apk
-          name: FilmCraft Android ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          generate_release_notes: true
+          name: mobile-crate
+          path: mobile-ffi
+
+  host-test:
+    needs: crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fetch FilmCraft sources
+        run: git clone --depth 1 --branch v0.21.0 $UPSTREAM upstream || git clone --depth 1 --branch 0.21.0 $UPSTREAM upstream || git clone --depth 1 $UPSTREAM upstream
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-crate
+          path: upstream/crates/mobile-ffi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - name: Test
+        working-directory: upstream
+        run: cargo test --release -p ${{ env.CRATE }}
+
+  android:
+    needs: host-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Fetch FilmCraft sources
+        run: git clone --depth 1 --branch v0.21.0 $UPSTREAM upstream || git clone --depth 1 --branch 0.21.0 $UPSTREAM upstream || git clone --depth 1 $UPSTREAM upstream
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-crate
+          path: upstream/crates/mobile-ffi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Point cargo-ndk at the preinstalled NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - name: Build arm64-v8a
+        working-directory: upstream
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: cargo ndk -t arm64-v8a --platform 26 -o dist/jniLibs build --release -p ${{ env.CRATE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-jniLibs
+          path: upstream/dist/jniLibs
+
+  ios:
+    needs: host-test
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - name: Fetch FilmCraft sources
+        run: git clone --depth 1 --branch v0.21.0 $UPSTREAM upstream || git clone --depth 1 --branch 0.21.0 $UPSTREAM upstream || git clone --depth 1 $UPSTREAM upstream
+      - uses: actions/download-artifact@v4
+        with:
+          name: mobile-crate
+          path: upstream/crates/mobile-ffi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - name: Build device
+        working-directory: upstream
+        run: cargo build --release -p ${{ env.CRATE }} --target aarch64-apple-ios
+      - name: Build simulator
+        working-directory: upstream
+        run: cargo build --release -p ${{ env.CRATE }} --target aarch64-apple-ios-sim
+      - name: Create xcframework
+        working-directory: upstream
+        run: xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libfilmcraft_mobile_ffi.a -library target/aarch64-apple-ios-sim/release/libfilmcraft_mobile_ffi.a -output dist/FilmCraftFFI.xcframework
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: upstream/dist/FilmCraftFFI.xcframework
